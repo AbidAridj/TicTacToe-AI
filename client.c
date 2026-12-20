@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <time.h>
+#include <math.h>
 
 
 #define max(a,b) ((a) > (b) ? (a) : (b))
@@ -213,10 +214,195 @@ int main( int argc , char *argv[] )
 
 
 // Function for estimating the quality of a configuration 'c' for player 'plr'
-double estimation( Conf c , char plr )
+/* ============================================================
+   EVALUATION FUNCTION
+   Positive score -> favorable for X
+   Negative score -> favorable for O
+   ============================================================ */
+
+
+/* Check whether a cell is empty */
+static int isEmptyCell(Conf c, int i, int j)
 {
-    // *** REPLACE WITH YOUR OWN ESTIMATION ***
-    return ( ( (double)(rand())/RAND_MAX ) - 0.5 ) * 1.9;
+    char cell = elt(c.mat, i, j);
+
+    return (cell != 'X' && cell != 'O');
+}
+
+
+/* Evaluate one segment of length M */
+static double evaluateWindow(Conf c, int i, int j, int di, int dj)
+{
+    int countX = 0;
+    int countO = 0;
+    int k;
+
+    double weight = 1.0;
+    double openFactor = 1.0;
+
+    /* Count X and O inside the window */
+    for (k = 0; k < M; k++)
+    {
+        int row = i + k * di;
+        int col = j + k * dj;
+
+        char cell = elt(c.mat, row, col);
+
+        if (cell == 'X')
+        {
+            countX++;
+        }
+        else if (cell == 'O')
+        {
+            countO++;
+        }
+    }
+
+    /* Empty window: no strategic value */
+    if (countX == 0 && countO == 0)
+    {
+        return 0.0;
+    }
+
+    /* Mixed window: blocked for both players */
+    if (countX > 0 && countO > 0)
+    {
+        return 0.0;
+    }
+
+    /* Calculate an exponential weight */
+    if (countX > 0)
+    {
+        for (k = 1; k < countX; k++)
+        {
+            weight *= 3.0;
+
+            if (weight > 1000000.0)
+            {
+                weight = 1000000.0;
+                break;
+            }
+        }
+    }
+    else
+    {
+        for (k = 1; k < countO; k++)
+        {
+            weight *= 3.0;
+
+            if (weight > 1000000.0)
+            {
+                weight = 1000000.0;
+                break;
+            }
+        }
+    }
+
+    /* Check the cell before the window */
+    {
+        int beforeRow = i - di;
+        int beforeCol = j - dj;
+
+        if (beforeRow >= 0 && beforeRow < N &&
+            beforeCol >= 0 && beforeCol < N)
+        {
+            if (isEmptyCell(c, beforeRow, beforeCol))
+            {
+                openFactor *= 1.5;
+            }
+        }
+    }
+
+    /* Check the cell after the window */
+    {
+        int afterRow = i + M * di;
+        int afterCol = j + M * dj;
+
+        if (afterRow >= 0 && afterRow < N &&
+            afterCol >= 0 && afterCol < N)
+        {
+            if (isEmptyCell(c, afterRow, afterCol))
+            {
+                openFactor *= 1.5;
+            }
+        }
+    }
+
+    /* Return positive score for X, negative score for O */
+    if (countX > 0)
+    {
+        return weight * openFactor;
+    }
+    else
+    {
+        return -weight * openFactor;
+    }
+}
+
+
+/* Main estimation function */
+double estimation(Conf c, char plr)
+{
+    double totalScore = 0.0;
+    double normalizedScore;
+
+    int i, j, d;
+
+    /*
+       Four directions are sufficient:
+       Horizontal, Vertical, Diagonal down-right,
+       and Diagonal down-left.
+    */
+
+    int di[4] = {0, 1, 1, 1};
+    int dj[4] = {1, 0, 1, -1};
+
+    /* plr is unused because the evaluation is always X-centric */
+    (void)plr;
+
+    /* Examine every possible M-length window */
+    for (i = 0; i < N; i++)
+    {
+        for (j = 0; j < N; j++)
+        {
+            for (d = 0; d < 4; d++)
+            {
+                int endRow = i + (M - 1) * di[d];
+                int endCol = j + (M - 1) * dj[d];
+
+                /* Verify that the entire window is inside the board */
+                if (endRow >= 0 && endRow < N &&
+                    endCol >= 0 && endCol < N)
+                {
+                    totalScore += evaluateWindow(
+                        c,
+                        i,
+                        j,
+                        di[d],
+                        dj[d]
+                    );
+                }
+            }
+        }
+    }
+
+    /*
+       Normalize the result to the interval (-1, 1).
+
+       This prevents heuristic values from exceeding
+       the terminal Minimax values of +1 and -1.
+    */
+
+    if (totalScore >= 0.0)
+{
+    normalizedScore = totalScore / (1000.0 + totalScore);
+}
+else
+{
+    normalizedScore = totalScore / (1000.0 - totalScore);
+}
+
+    return normalizedScore;
 }
 
 
