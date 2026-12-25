@@ -1,13 +1,7 @@
-// Example of TCP Client tictactoe NxN
-// this client implements a standard minmax with alpha/beta pruning algorithm
-// - the "Estimation function" returns random scores
-// - the "timeout" is not taken into account
-// TODO:
-// - implement an effective estimation function
-// - limit the exploration time to at most TMO seconds
-// Hidouci & Hadim / TP3 TPRO / 2CS / ESI 2025
+// TCP Client tictactoe NxN : minimax alpha-beta, estimation, limite de temps
 
 
+#define _POSIX_C_SOURCE 200809L   
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,93 +11,71 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <time.h>
-#include <math.h>
 
-
-#define max(a,b) ((a) > (b) ? (a) : (b))
-
-// access to 2D-dynamic arrays t[N][N] : elt(t,i,j) --> t[i,j]
+// acces aux tableaux 2D dynamiques : t[i][j]
 #define elt(t,i,j) (t)[(i)*(N)+(j)]
 
-
-// type of a configuration state
+// une configuration (etat de la grille)
 typedef struct tconf {
-    char *mat;     // the 2d grid (NxN) of chars
+    char *mat;     // grille NxN
     double score;
-    int i,j;       // the last move (coord of the last updated cell)
+    int i,j;       // dernier coup joue
 } Conf;
 
+/* Declarations */
+void initConf(Conf *c);
+void gen_succ(Conf c, char plr, Conf T[], int *n);
+double minmax_ab(Conf conf, char mode, int h, double alpha, double beta);
+int terminale(Conf c, int *cout);
+double estimation(Conf c, char plr);
+void machinejoue(char pl, Conf *c);
+int isTimeUp(void);
 
-/* Functions interface */
+/* Variables globales */
+int di[8] = { 0,+1,+1,+1, 0,-1,-1,-1 };
+int dj[8] = {+1,+1, 0,-1,-1,-1, 0,+1 };
 
-void initConf( Conf *c);
-void gen_succ( Conf c, char plr , Conf T[] , int *n );
-double minmax_ab( Conf conf, char mode , int h , double alpha , double beta );
-int terminale( Conf c , int *cout );
-double estimation( Conf c , char plr );
-void machinejoue( char pl, Conf *c );
-int confcmp321(const void *a, const void *b);
-int confcmp123(const void *a, const void *b);
-void affect( Conf *dest , Conf src );
+int tmo = 5;    // temps autorise par coup (envoye par le serveur)
+int N = 7;      // taille de la grille
+int M = 4;      // longueur de l'alignement gagnant
+int HMAX = 20;  // profondeur max (le temps arrete la recherche avant)
 
-
-/* Global variables */
-
-// indice increments to test the 8 directions in a grid
-int di[8] = { 0,+1,+1,+1, 0,-1,-1,-1 } ;
-int dj[8] = {+1,+1, 0,-1,-1,-1, 0,+1 } ;
-
-// default game parameters
-int tmo = 5;  // timeout allowed to the player (actually not used)
-int N = 7;    // grid size ( N x N )
-int M = 4;    // length of winning alignment in the 8 directions
-int HMAX = 2; // maximum exploration depth
-
+struct timespec searchDeadline;  // heure limite de la recherche
+int timeLimitReached = 0;
 
 /********************************************************/
 
-int main( int argc , char *argv[] )
+int main(int argc, char *argv[])
 {
-
-    // socket to connect with the game server
     int client_sock;
     struct sockaddr_in server_addr, client_addr;
     socklen_t client_addr_len = sizeof(client_addr);
     char ip_serv[40];
-    int port_serv, port_client;
-
+    int port_serv = 12345;
     char buf[100];
     char pl_name[40];
-
     Conf c;
     int i, j, val;
-    double cout;
+    char pl;   // notre symbole
+    char adv;  // symbole adverse
 
-    char pl;  // the actual player  : 'X' or 'O'
-    char adv; // the opponent player: 'O' or 'X'
-
-    if ( argc > 1 ) { // get HMAX from command line parameter
+    if (argc > 1)
         HMAX = atoi(argv[1]);
-    }
     printf("HMAX = %d\n", HMAX);
 
-    // get other param from std input...
     printf("Player name ? : ");
-    fgets(pl_name, 40, stdin);
-    pl_name[39] = '\0';
-    pl_name[ strlen(pl_name)-1] = '\0';  // to discard '\n' from the input
+    if (fgets(pl_name, sizeof(pl_name), stdin) == NULL) return 1;
+    pl_name[strcspn(pl_name, "\n")] = '\0';
 
     printf("Server IP addr ? (127.0.0.1) : ");
-    fgets(ip_serv, 20 , stdin);
-    ip_serv[ strlen(ip_serv)-1 ] = '\0'; // to discard '\n'
-    if ( strlen(ip_serv) < 7 )
-        strcpy( ip_serv, "127.0.0.1" );
+    if (fgets(ip_serv, sizeof(ip_serv), stdin) == NULL) return 1;
+    ip_serv[strcspn(ip_serv, "\n")] = '\0';
+    if (strlen(ip_serv) < 7)
+        strcpy(ip_serv, "127.0.0.1");
 
     printf("Server Port Number ? (12345) : ");
-    fgets(buf, 20 , stdin);
-    if ( strlen(buf) < 2 )
-        port_serv = 12345;
-    else
+    if (fgets(buf, 20, stdin) == NULL) return 1;
+    if (strlen(buf) >= 2)
         sscanf(buf, " %d", &port_serv);
 
     printf("Server : < ip = %s , port = %d > \n\n", ip_serv, port_serv);
@@ -112,543 +84,315 @@ int main( int argc , char *argv[] )
     server_addr.sin_port = htons(port_serv);
     inet_pton(AF_INET, ip_serv, &server_addr.sin_addr);
 
-    // Connect to server ...
     client_sock = socket(AF_INET, SOCK_STREAM, 0);
-    connect(client_sock, (struct sockaddr*)&server_addr, sizeof(server_addr));
-
-    // get informations on client socket
-    if (getsockname(client_sock, (struct sockaddr *)&client_addr, &client_addr_len) == -1) {
-       perror("Erreur lors de la récupération des informations du socket");
-       close(client_sock);
-       exit(EXIT_FAILURE);
+    if (connect(client_sock, (struct sockaddr*)&server_addr, sizeof(server_addr)) == -1) {
+        perror("Connexion au serveur impossible");
+        exit(EXIT_FAILURE);
     }
-    // client port number
-    port_client = ntohs(client_addr.sin_port);
-    printf("Client use port number : %d\n", port_client);
 
-    // send player name to server
+    if (getsockname(client_sock, (struct sockaddr *)&client_addr, &client_addr_len) == -1) {
+        perror("getsockname");
+        close(client_sock);
+        exit(EXIT_FAILURE);
+    }
+    printf("Client use port number : %d\n", ntohs(client_addr.sin_port));
+
     send(client_sock, pl_name, strlen(pl_name)+1, 0);
     printf("name sent to server = \"%s\"\n", pl_name);
 
-    // get game parameters from the server :
-    // N (gridSize) M(alignmentLength) tmo(timeout allowed for one move) pl(playerType : 'X' or 'O')
-    recv(client_sock, buf, sizeof(buf), 0);
-    sscanf( buf, " %d %d %d %c", &N, &M, &tmo, &pl );
+    // parametres du jeu envoyes par le serveur
+    if (recv(client_sock, buf, sizeof(buf), 0) <= 0) return 1;
+    sscanf(buf, " %d %d %d %c", &N, &M, &tmo, &pl);
     printf("param received: N=%d, M=%d, tmo=%d, pl=%c\n", N, M, tmo, pl);
 
-    initConf( &c );
+    initConf(&c);
+    adv = (pl == 'X') ? 'O' : 'X';
 
-    // initialize random numbers generator
-    srand( time(NULL));
-
-    // the first move to start the game is from player 'X' ...
-    if ( pl == 'X' ) {
-        // if this client is player 'X', then choose its first move, the result conf is c
-        machinejoue(pl , &c );
-
-        i = c.i;
-        j = c.j;
-        if ( i == -1 ) {
-            i = 0;
-            j = 0;
-            elt( c.mat,i,j) = 'X';
-        }
-
-        // respond to the server with the first chosen move (i,j) ...
-        sprintf(buf, "%d %d\n", i, j);
+    // X commence
+    if (pl == 'X') {
+        machinejoue(pl, &c);
+        sprintf(buf, "%d %d\n", c.i, c.j);
         send(client_sock, buf, strlen(buf)+1, 0);
-        printf("my move : %c at %d %d\n", pl, i, j);
-
-        // the opposing player is 'O'
-        adv = 'O';
-
-    }
-    else {
-        // if this client is player 'O' then just wait the prompt from server ...
-        // the opposing player is 'X'
-        adv = 'X';
+        printf("my move : %c at %d %d\n", pl, c.i, c.j);
     }
 
     while (1) {
+        // attendre le coup adverse (ou la fin de partie)
+        if (recv(client_sock, buf, sizeof(buf), 0) <= 0)
+            break;                      // connexion fermee par le serveur
 
-        // wait the prompt from server (containing also the last opponent player move)
-        recv(client_sock, buf, sizeof(buf), 0);
-        if ( buf[0] == adv ) {
-            sscanf( buf+5, "%d %d", &i, &j );
+        if (buf[0] == adv) {
+            sscanf(buf+5, "%d %d", &i, &j);
             printf("received opponent move: %c at %d %d\n", adv, i, j);
         }
         else {
-            // gameover
-            sscanf( buf+15, " %d", &val);
+            sscanf(buf+15, " %d", &val);
             printf("received an end_of_game: gameover cost = %d\n", val);
-            close( client_sock );
             break;
         }
 
         elt(c.mat,i,j) = adv;
 
-        // choose a move ...
-        machinejoue(pl , &c );
-
-        i = c.i;
-        j = c.j;
-        if ( i == -1 ) {
-            close( client_sock );
+        machinejoue(pl, &c);
+        if (c.i == -1)
             break;
-        }
 
-        // respond to the server with the chosen move (i,j) ...
-        sprintf(buf, "%d %d\n", i, j);
+        sprintf(buf, "%d %d\n", c.i, c.j);
         send(client_sock, buf, strlen(buf)+1, 0);
-        printf("my move : %c at %d %d (cost=%5.2f)\n", pl, i, j, c.score);
+        printf("my move : %c at %d %d (cost=%5.2f)\n", pl, c.i, c.j, c.score);
+    }
 
-    } // end_while (1)
-
+    close(client_sock);
+    free(c.mat);
     return 0;
+}
 
-}  // main
-
-
-
-/* Functions implementation */
-
-
-// Function for estimating the quality of a configuration 'c' for player 'plr'
 /* ============================================================
-   EVALUATION FUNCTION
-   Positive score -> favorable for X
-   Negative score -> favorable for O
+   FONCTION D'EVALUATION
+   score positif = bon pour X, score negatif = bon pour O
    ============================================================ */
 
-
-/* Check whether a cell is empty */
-static int isEmptyCell(Conf c, int i, int j)
+// note d'une fenetre de M cases
+static double evaluateWindow(Conf c, int i, int j, int dr, int dc)
 {
-    char cell = elt(c.mat, i, j);
-
-    return (cell != 'X' && cell != 'O');
-}
-
-
-/* Evaluate one segment of length M */
-static double evaluateWindow(Conf c, int i, int j, int di, int dj)
-{
-    int countX = 0;
-    int countO = 0;
-    int k;
-
+    int countX = 0, countO = 0, k, count;
     double weight = 1.0;
-    double openFactor = 1.0;
 
-    /* Count X and O inside the window */
-    for (k = 0; k < M; k++)
-    {
-        int row = i + k * di;
-        int col = j + k * dj;
-
-        char cell = elt(c.mat, row, col);
-
-        if (cell == 'X')
-        {
-            countX++;
-        }
-        else if (cell == 'O')
-        {
-            countO++;
-        }
+    for (k = 0; k < M; k++) {
+        char cell = elt(c.mat, i + k*dr, j + k*dc);
+        if (cell == 'X') countX++;
+        else if (cell == 'O') countO++;
     }
 
-    /* Empty window: no strategic value */
-    if (countX == 0 && countO == 0)
-    {
+    // fenetre vide ou bloquee
+    if ((countX == 0 && countO == 0) || (countX > 0 && countO > 0))
         return 0.0;
-    }
 
-    /* Mixed window: blocked for both players */
-    if (countX > 0 && countO > 0)
-    {
-        return 0.0;
-    }
+    // poids exponentiel : 1, 3, 9, ...
+    count = countX + countO;
+    for (k = 1; k < count && weight < 1000000.0; k++)
+        weight *= 3.0;
 
-    /* Calculate an exponential weight */
-    if (countX > 0)
-    {
-        for (k = 1; k < countX; k++)
-        {
-            weight *= 3.0;
+    // bonus si la case avant la fenetre est libre
+    int r = i - dr, col = j - dc;
+    if (r >= 0 && r < N && col >= 0 && col < N && elt(c.mat, r, col) == ' ')
+        weight *= 1.5;
 
-            if (weight > 1000000.0)
-            {
-                weight = 1000000.0;
-                break;
-            }
-        }
-    }
-    else
-    {
-        for (k = 1; k < countO; k++)
-        {
-            weight *= 3.0;
+    // bonus si la case apres la fenetre est libre
+    r = i + M*dr;
+    col = j + M*dc;
+    if (r >= 0 && r < N && col >= 0 && col < N && elt(c.mat, r, col) == ' ')
+        weight *= 1.5;
 
-            if (weight > 1000000.0)
-            {
-                weight = 1000000.0;
-                break;
-            }
-        }
-    }
-
-    /* Check the cell before the window */
-    {
-        int beforeRow = i - di;
-        int beforeCol = j - dj;
-
-        if (beforeRow >= 0 && beforeRow < N &&
-            beforeCol >= 0 && beforeCol < N)
-        {
-            if (isEmptyCell(c, beforeRow, beforeCol))
-            {
-                openFactor *= 1.5;
-            }
-        }
-    }
-
-    /* Check the cell after the window */
-    {
-        int afterRow = i + M * di;
-        int afterCol = j + M * dj;
-
-        if (afterRow >= 0 && afterRow < N &&
-            afterCol >= 0 && afterCol < N)
-        {
-            if (isEmptyCell(c, afterRow, afterCol))
-            {
-                openFactor *= 1.5;
-            }
-        }
-    }
-
-    /* Return positive score for X, negative score for O */
-    if (countX > 0)
-    {
-        return weight * openFactor;
-    }
-    else
-    {
-        return -weight * openFactor;
-    }
+    return (countX > 0) ? weight : -weight;
 }
 
-
-/* Main estimation function */
+// note de la grille, toujours strictement entre -1 et 1
 double estimation(Conf c, char plr)
 {
-    double totalScore = 0.0;
-    double normalizedScore;
-
+    int dr[4] = {0, 1, 1, 1};
+    int dc[4] = {1, 0, 1, -1};
+    double total = 0.0;
     int i, j, d;
 
-    /*
-       Four directions are sufficient:
-       Horizontal, Vertical, Diagonal down-right,
-       and Diagonal down-left.
-    */
+    (void)plr;  // evaluation toujours du point de vue de X
 
-    int di[4] = {0, 1, 1, 1};
-    int dj[4] = {1, 0, 1, -1};
-
-    /* plr is unused because the evaluation is always X-centric */
-    (void)plr;
-
-    /* Examine every possible M-length window */
     for (i = 0; i < N; i++)
-    {
         for (j = 0; j < N; j++)
-        {
-            for (d = 0; d < 4; d++)
-            {
-                int endRow = i + (M - 1) * di[d];
-                int endCol = j + (M - 1) * dj[d];
+            for (d = 0; d < 4; d++) {
+                int endRow = i + (M-1)*dr[d];
+                int endCol = j + (M-1)*dc[d];
+                if (endRow >= 0 && endRow < N && endCol >= 0 && endCol < N)
+                    total += evaluateWindow(c, i, j, dr[d], dc[d]);
+            }
 
-                /* Verify that the entire window is inside the board */
-                if (endRow >= 0 && endRow < N &&
-                    endCol >= 0 && endCol < N)
-                {
-                    totalScore += evaluateWindow(
-                        c,
-                        i,
-                        j,
-                        di[d],
-                        dj[d]
-                    );
+    if (total >= 0.0)
+        return total / (1000.0 + total);
+    return total / (1000.0 - total);
+}
+
+// la partie est-elle finie ? cout = 1 (X gagne), -1 (O gagne), 0 (nul)
+int terminale(Conf c, int *cout)
+{
+    int i, j, a, b, r, k;
+    int matchNul = 1;
+
+    for (i = 0; i < N; i++)
+        for (j = 0; j < N; j++) {
+            if (elt(c.mat,i,j) == ' ') {
+                matchNul = 0;
+                continue;
+            }
+            for (k = 0; k < 4; k++) {
+                a = i + di[k];
+                b = j + dj[k];
+                r = 1;
+                while (r < M && a >= 0 && a < N && b >= 0 && b < N &&
+                       elt(c.mat,a,b) == elt(c.mat,i,j)) {
+                    a += di[k];
+                    b += dj[k];
+                    r++;
+                }
+                if (r == M) {
+                    *cout = (elt(c.mat,i,j) == 'X') ? 1 : -1;
+                    return 1;
                 }
             }
         }
+
+    if (matchNul) {
+        *cout = 0;
+        return 1;
     }
-
-    /*
-       Normalize the result to the interval (-1, 1).
-
-       This prevents heuristic values from exceeding
-       the terminal Minimax values of +1 and -1.
-    */
-
-    if (totalScore >= 0.0)
-{
-    normalizedScore = totalScore / (1000.0 + totalScore);
-}
-else
-{
-    normalizedScore = totalScore / (1000.0 - totalScore);
-}
-
-    return normalizedScore;
-}
-
-
-// check if configuration c is an endgame
-int terminale( Conf c , int *cout )
-// cout : cost (-1, 0 or +1) of final config c
-{
-    int i,j,a,b,r,k;
-    int matchNul = 1;
-
-    for (i=0; i<N; i++)
-        for (j=0; j<N; j++)
-            if ( elt(c.mat,i,j) != ' ' ) {
-               // check the 4 first directions from cell mat[i][j] ...
-               // (the other 4 remaining directions will be checked by symmetry)
-               for (k=0; k<4; k++) {
-                   a = i+di[k];
-                   b = j+dj[k];
-                   r = 1;
-                   while ( r<M && a<N && a>=0 && b<N && b>=0 )
-                   {
-                       if ( elt(c.mat,a,b) != elt(c.mat,i,j) )
-                           break;
-                       else {
-                           a += di[k];
-                           b += dj[k];
-                           r++;
-                       }
-                   }
-                   if ( r== M ) {
-                      if (elt(c.mat,i,j) == 'X')
-                           c.score = *cout = 1;
-                      else
-                           c.score = *cout = -1;
-                      return 1;
-                   }
-               } // for k
-            }
-            else // (i.e.  c.mat[i][j] is ' ' )
-                matchNul = 0;
-        // end_for j
-    //end_for i
-
-    if ( matchNul ) {
-       // all cells are occupied and there is no victory for any player, so it is a draw (cost = 0)
-       c.score = *cout = 0;
-       return 1;
-    }
-
-    // there is no victory and there is at least one empty cell ==> c is non-terminal conf
     return 0;
 }
 
-
-// minmax with alpha/beta pruning
-// explores at most h levels, starting from config conf
-double minmax_ab( Conf conf, char mode , int h , double alpha, double beta )
+// le temps de recherche est-il ecoule ?
+int isTimeUp(void)
 {
-   int n, i, j, cout;
-   double score, score2;
-   Conf T[N*N];
+    struct timespec now;
 
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec > searchDeadline.tv_sec ||
+        (now.tv_sec == searchDeadline.tv_sec &&
+         now.tv_nsec >= searchDeadline.tv_nsec)) {
+        timeLimitReached = 1;
+        return 1;
+    }
+    return 0;
+}
 
-   // If we have reached the end of the game, we return the score: -1, 0 or +1
-   if ( terminale(conf, &cout) )
-      return cout;   // cout = -1, 0 or +1
-
-   // if we reach the maximum depth of exploration, we return an estimate in ]-1 , +1[
-   if ( h == 0 )
-       return estimation( conf , mode );
-
-   // otherwise we continue to descend (recursively) in the tree...
-   if ( mode == 'X' ) {
-
-      gen_succ( conf, 'X', T, &n );
-
-      score = alpha;
-      for ( i=0; i<n; i++ ) {
-          score2 = minmax_ab( T[i], 'O' , h-1 , score , beta );
-          if (score2 > score)
-              score = score2;
-          if (score >= beta) {
-              // free T[]...
-              for (j=0; j<n; j++)
-                  free(T[j].mat);
-
-              return score;   // Beta type pruning
-          }
-      }
-   }
-   else  { // i.e. mode == 'O'
-
-      gen_succ( conf, 'O', T , &n );
-
-      score = beta;
-      for ( i=0; i<n; i++ ) {
-          score2 = minmax_ab( T[i], 'X' , h-1 , alpha , score );
-          if (score2 < score)
-              score = score2;
-          if (score <= alpha) {
-              // free T[]...
-              for (j=0; j<n; j++)
-                  free(T[j].mat);
-
-              return score;   // Alpha type pruning
-          }
-      }
-
-   } // end [if ( mode == 'X' ) ... else ( mode == 'O' ) ...]
-
-   // free T[]...
-   for (j=0; j<n; j++)
-        free(T[j].mat);
-
-   return score;
-
-} // end of minmax
-
-
-// choose a move (c) for player pl
-// the returned conf c contains i=-1 and j=-1 when there in no legal move for player pl
-// otherwise < c.i , c.j > is the new position for the player's symbol
-void machinejoue( char pl, Conf *c )
+// minimax avec elagage alpha-beta et limite de temps
+double minmax_ab(Conf conf, char mode, int h, double alpha, double beta)
 {
-    int k;
+    int n, i, cout;
+    double score, score2;
     Conf T[N*N];
-    int n;
-    double cout, val;
-    char adv;
+
+    if (terminale(conf, &cout))
+        return cout;
+
+    if (h == 0 || isTimeUp())
+        return estimation(conf, mode);
+
+    gen_succ(conf, mode, T, &n);
+    score = (mode == 'X') ? alpha : beta;
+
+    for (i = 0; i < n; i++) {
+        if (mode == 'X') {                       // X maximise
+            score2 = minmax_ab(T[i], 'O', h-1, score, beta);
+            if (timeLimitReached) break;
+            if (score2 > score) score = score2;
+            if (score >= beta) break;            // coupe beta
+        }
+        else {                                   // O minimise
+            score2 = minmax_ab(T[i], 'X', h-1, alpha, score);
+            if (timeLimitReached) break;
+            if (score2 < score) score = score2;
+            if (score <= alpha) break;           // coupe alpha
+        }
+    }
+
+    for (i = 0; i < n; i++)
+        free(T[i].mat);
+
+    return score;
+}
+
+// choisir le meilleur coup (approfondissement iteratif)
+void machinejoue(char pl, Conf *c)
+{
+    int k, n, depth;
+    int bestIndex = 0;
+    double bestScore = 0.0;
+    char adv = (pl == 'X') ? 'O' : 'X';
+    double perte = (pl == 'X') ? -1.0 : 1.0;
+    Conf T[N*N];
+    struct timespec now;
 
     c->i = -1;
     c->j = -1;
 
-    if ( pl == 'O') {
-       cout = +2;    // +infinity
-       gen_succ( *c , 'O' , T , &n );
-       for (k=0; k<n ; k++)  {
-              val = minmax_ab( T[k] , 'X' , HMAX , -2 , cout );
-              if ( val < cout) {
-                  cout = val;
-                  affect(c,T[k]);
-                  c->score = cout;
-              }
-       }
+    gen_succ(*c, pl, T, &n);
+    if (n == 0)
+        return;
 
+    // heure limite = maintenant + tmo - 0.2 s
+    double budget = tmo - 0.2;
+    if (budget <= 0) budget = 0.01;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    searchDeadline.tv_sec = now.tv_sec + (time_t)budget;
+    searchDeadline.tv_nsec = now.tv_nsec + (long)((budget - (long)budget) * 1e9);
+    if (searchDeadline.tv_nsec >= 1000000000L) {
+        searchDeadline.tv_sec++;
+        searchDeadline.tv_nsec -= 1000000000L;
     }
-    else {  //i.e. pl == 'X'
-       cout = -2;    // -infinity
-       gen_succ( *c , 'X' , T , &n );
-       for (k=0; k<n; k++) {
-              val = minmax_ab( T[k] , 'O' , HMAX , cout , +2 );
-              T[k].score = val;
-              if ( val > cout) {
-                  cout = val;
-                  affect(c,T[k]);
-                  c->score = cout;
-              }
-       } //for k
+    timeLimitReached = 0;
 
-    } // end if pl == 'O' ... else ...
+    for (depth = 1; depth <= HMAX && depth <= n; depth++) {
+        double alpha = -2.0, beta = 2.0;
+        double current = (pl == 'X') ? -2.0 : 2.0;
+        int currentIndex = 0;
 
-    // free T[]
-    for (k=0; k<n; k++)
-        free(T[k].mat);
+        for (k = 0; k < n; k++) {
+            if (isTimeUp()) break;
 
-} // end machinejoue
+            double val = minmax_ab(T[k], adv, depth-1, alpha, beta);
+            if (timeLimitReached) break;
 
-
-void initConf( Conf *c)
-{
-    int i,j;
-
-    c->mat = malloc( N*N * sizeof(char) );
-    for (i=0; i<N; i++) {
-        for (j=0; j<N; j++) {
-           //c->mat[i][j] = ' ';
-           elt(c->mat,i,j) = ' ';
+            if ((pl == 'X' && val > current) || (pl == 'O' && val < current)) {
+                current = val;
+                currentIndex = k;
+            }
+            if (pl == 'X' && val > alpha) alpha = val;
+            if (pl == 'O' && val < beta)  beta = val;
         }
+
+        if (timeLimitReached) break;   // profondeur incomplete : ignoree
+
+        if (current == perte) break;   // defaite prevue : garder le coup d'avant
+
+        bestIndex = currentIndex;
+        bestScore = current;
+
+        if (current == -perte) break;  // victoire trouvee
     }
+
+    memcpy(c->mat, T[bestIndex].mat, N*N);
+    c->i = T[bestIndex].i;
+    c->j = T[bestIndex].j;
+    c->score = bestScore;
+
+    for (k = 0; k < n; k++)
+        free(T[k].mat);
+}
+
+void initConf(Conf *c)
+{
+    c->mat = malloc(N*N);
+    memset(c->mat, ' ', N*N);
     c->score = 0;
     c->i = -1;
     c->j = -1;
 }
 
-
-void gen_succ( Conf c, char plr , Conf T[] , int *n )
+// generer tous les coups possibles du joueur plr
+void gen_succ(Conf c, char plr, Conf T[], int *n)
 {
-    int i,j;
-    Conf d;
+    int i, j;
 
     *n = 0;
-
-    affect(&d,c);
-    for (i=0; i<N; i++)
-        for (j=0; j<N; j++)
-            if ( elt(c.mat,i,j) == ' ' ) {
-                elt(d.mat,i,j) = plr;
-
-                affect(&(T[ *n ]) , d);
-
-                T[ *n ].i = i;
-                T[ *n ].j = j;
+    for (i = 0; i < N; i++)
+        for (j = 0; j < N; j++)
+            if (elt(c.mat,i,j) == ' ') {
+                T[*n].mat = malloc(N*N);
+                if (T[*n].mat == NULL) continue;
+                memcpy(T[*n].mat, c.mat, N*N);
+                elt(T[*n].mat,i,j) = plr;
+                T[*n].i = i;
+                T[*n].j = j;
+                T[*n].score = 0;
                 (*n)++;
-
-                free( d.mat );
-                affect(&d,c);
             }
-
-}  // end gen_succ
-
-
-/* Comparison functions used with qsort     */
-// 'a' and 'b' are configurations
-int confcmp123(const void *a, const void *b)        // ascending order
-{
-    double x = ((Conf *)a)->score, y = ((Conf *)b)->score;
-    if ( x < y )
-        return -1;
-    if ( x == y )
-        return 0;
-    return 1;
-}  // end confcmp123
-
-
-int confcmp321(const void *a, const void *b)        // descending order
-{
-    double x = ((Conf *)a)->score, y = ((Conf *)b)->score;
-    if ( x < y )
-        return 1;
-    if ( x == y )
-        return 0;
-    return -1;
-}  // end confcmp321
-
-
-// Conf assignment : dest <-- src
-void affect( Conf *dest , Conf src )
-{
-    int i,j;
-
-    dest->mat = malloc( N*N * sizeof(char) );
-    for (i=0; i<N; i++)
-        for (j=0; j<N; j++)
-            elt(dest->mat,i,j) = elt(src.mat,i,j);
-    dest->score = src.score;
-    dest->i = src.i;
-    dest->j = src.j;
 }
-
